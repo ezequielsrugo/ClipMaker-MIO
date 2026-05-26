@@ -153,12 +153,13 @@ def query_has_intent_alias(query_text, intent_key):
     return False
 
 def to_seconds(timestamp):
-    parts = list(map(int, timestamp.strip().split(":")))
+    cleaned = timestamp.strip().replace(";", ":").replace(".", ":")
+    parts = list(map(int, cleaned.split(":")))
     if len(parts) == 2:
         return parts[0] * 60 + parts[1]
     if len(parts) == 3:
         return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    raise ValueError(f"Invalid timestamp: '{timestamp}' â€” use MM:SS or HH:MM:SS")
+    raise ValueError(f"Invalid timestamp: '{timestamp}' - use MM:SS or HH:MM:SS")
 
 def assign_periods(df, period_column, fallback_row):
     if period_column:
@@ -2472,6 +2473,336 @@ def delete_snapshot(name):
     snapshot_file = _get_snapshots_dir() / f"{name}.json"
     if snapshot_file.exists():
         snapshot_file.unlink()
+
+
+def run_multi_match_clips(match_configs, output_dir, output_filename, mode, log_queue, progress_queue):
+    """Export clips from multiple matches into one or separate videos."""
+    import subprocess
+    import tempfile
+    import shutil
+
+    def log(msg):
+        log_queue.put({"type": "log", "msg": msg})
+
+    def prog(current, total, elapsed, phase="clips"):
+        progress_queue.put({"current": current, "total": total, "elapsed": elapsed, "phase": phase})
+
+    def get_ffmpeg_binary():
+        cmd = shutil.which("ffmpeg")
+        if cmd:
+            return cmd
+        try:
+            from moviepy.config import FFMPEG_BINARY
+            if os.path.exists(FFMPEG_BINARY):
+                return FFMPEG_BINARY
+        except Exception:
+            pass
+        raise ValueError("FFmpeg not found. Please ensure FFmpeg is installed.")
+
+    def cut_clip(ffmpeg_bin, src, start, end, out_path):
+        cmd = [
+            ffmpeg_bin, "-y",
+            "-ss", str(start), "-i", src, "-t", str(end - start),
+            "-map", "0:v:0", "-map", "0:a:0",
+            "-c", "copy",
+            "-avoid_negative_ts", "make_zero",
+            out_path,
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise ValueError("FFmpeg error: " + r.stderr[-400:])
+
+    _codec_cache = {}
+    def _get_video_codec(ffmpeg_bin, src):
+        if src not in _codec_cache:
+            r = subprocess.run([ffmpeg_bin, "-i", src], capture_output=True, text=True)
+            txt = (r.stdout + r.stderr).lower()
+            if "hevc" in txt or "h.265" in txt:
+                _codec_cache[src] = "hevc"
+            else:
+                _codec_cache[src] = "h264"
+        return _codec_cache[src]
+
+    def cut_clip_ts(ffmpeg_bin, src, start, end, out_path):
+        """Cut to MPEG-TS with video copy + audio normalize.
+        TS embeds SPS/PPS inline so clips from different sources concat fine."""
+        codec = _get_video_codec(ffmpeg_bin, src)
+        bsf = "hevc_mp4toannexb" if codec == "hevc" else "h264_mp4toannexb"
+        cmd = [
+            ffmpeg_bin, "-y",
+            "-ss", str(start), "-i", src, "-t", str(end - start),
+            "-map", "0:v:0", "-map", "0:a:0",
+            "-c:v", "copy", "-bsf:v", bsf,
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
+            "-f", "mpegts",
+            "-avoid_negative_ts", "make_zero",
+            out_path,
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise ValueError("FFmpeg TS error: " + r.stderr[-400:])
+
+    def concat_ts_to_mp4(ffmpeg_bin, ts_paths, out_path):
+        """Concat TS clips directly to MP4 — single pass, no re-encode."""
+        tmp2 = tempfile.mkdtemp()
+        list_path = os.path.join(tmp2, "concat.txt")
+        try:
+            with open(list_path, "w", encoding="utf-8") as f:
+                for p in ts_paths:
+                    f.write("file '" + p.replace("\\", "/") + "'\n")
+            r = subprocess.run(
+                [ffmpeg_bin, "-y",
+                 "-f", "concat", "-safe", "0", "-i", list_path,
+                 "-c", "copy",
+                 "-movflags", "+faststart",
+                 out_path],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise ValueError("TS->MP4 error: " + r.stderr[-600:])
+        finally:
+            try: os.remove(list_path)
+            except OSError: pass
+            try: os.rmdir(tmp2)
+            except OSError: pass
+
+    def concat_files(ffmpeg_bin, clip_paths, out_path):
+        tmp_dir2 = tempfile.mkdtemp()
+        list_path = os.path.join(tmp_dir2, "concat.txt")
+        try:
+            with open(list_path, "w", encoding="utf-8") as f:
+                for p in clip_paths:
+                    f.write("file '" + p.replace("\\", "/") + "'\n")
+            r = subprocess.run(
+                [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", out_path],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise ValueError("FFmpeg concat error: " + r.stderr[-600:])
+        finally:
+            try: os.remove(list_path)
+            except OSError: pass
+            try: os.rmdir(tmp_dir2)
+            except OSError: pass
+
+    def _probe_video_props(path, ffmpeg_bin):
+        """Return (width, height, fps_str) of the first video stream."""
+        import re as _re
+        r = subprocess.run([ffmpeg_bin, "-i", path], capture_output=True, text=True)
+        txt = r.stdout + r.stderr
+        wh = _re.search(r"(\d{3,5})x(\d{3,5})", txt)
+        fps_m = _re.search(r"(\d+(?:\.\d+)?)\s*(?:fps|tbr)", txt)
+        w = int(wh.group(1)) if wh else 1920
+        h = int(wh.group(2)) if wh else 1080
+        fps = fps_m.group(1) if fps_m else "25"
+        return w, h, fps
+
+    def _combine_reels(ffmpeg_bin, reel_paths, out_path):
+        """Combine N per-match reels using filter_complex (handles different stream properties)."""
+        n = len(reel_paths)
+        w, h, fps = _probe_video_props(reel_paths[0], ffmpeg_bin)
+        cmd = [ffmpeg_bin, "-y"]
+        for p in reel_paths:
+            cmd.extend(["-i", p])
+        fparts = []
+        scale_str = str(w) + ":" + str(h)
+        for i in range(n):
+            fparts.append(
+                "[" + str(i) + ":v:0]scale=" + scale_str + ":force_original_aspect_ratio=decrease,"
+                "pad=" + scale_str + ":(ow-iw)/2:(oh-ih)/2,fps=" + fps + ",setsar=1[v" + str(i) + "]"
+            )
+            fparts.append(
+                "[" + str(i) + ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a" + str(i) + "]"
+            )
+        seq = "".join("[v" + str(i) + "][a" + str(i) + "]" for i in range(n))
+        fparts.append(seq + "concat=n=" + str(n) + ":v=1:a=1[vout][aout]")
+        cmd += [
+            "-filter_complex", ";".join(fparts),
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            out_path,
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise ValueError("FFmpeg combine error: " + r.stderr[-800:])
+
+    def get_video_duration(path, ffmpeg_bin):
+        r = subprocess.run([ffmpeg_bin, "-i", path], capture_output=True, text=True)
+        import re as _re
+        m = _re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", r.stdout + r.stderr)
+        if not m:
+            raise ValueError("Could not determine duration of " + path)
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+    os.makedirs(output_dir, exist_ok=True)
+    try:
+        ffmpeg_bin = get_ffmpeg_binary()
+    except ValueError as e:
+        log("[ERR] " + str(e))
+        return
+
+    total_matches = len(match_configs)
+    if total_matches == 0:
+        log("[ERR] No match configs provided.")
+        return
+
+    log("Computing clips for " + str(total_matches) + " matches...")
+    all_specs = []
+
+    for match_idx, cfg in enumerate(match_configs, 1):
+        match_label = cfg.get("match_label") or ("Match " + str(match_idx))
+        log("  [" + str(match_idx) + "/" + str(total_matches) + "] " + match_label)
+        try:
+            df = read_csv_safe(cfg["data_file"])
+            for col in ["minute", "second", "type"]:
+                if col not in df.columns:
+                    raise ValueError("CSV missing column " + repr(col))
+            period_start = {1: to_seconds(cfg["half1_time"]), 2: to_seconds(cfg["half2_time"])}
+            if cfg.get("half3_time", "").strip(): period_start[3] = to_seconds(cfg["half3_time"])
+            if cfg.get("half4_time", "").strip(): period_start[4] = to_seconds(cfg["half4_time"])
+            if cfg.get("half5_time", "").strip(): period_start[5] = to_seconds(cfg["half5_time"])
+            period_offset = {1: (0, 0), 2: (45, 0), 3: (90, 0), 4: (105, 0), 5: (120, 0)}
+            df = assign_periods(df, cfg.get("period_column") or None, cfg.get("fallback_row"))
+            hf = cfg.get("half_filter", "Both halves")
+            if hf == "1st half only": df = df[df["resolved_period"] == 1]
+            elif hf == "2nd half only": df = df[df["resolved_period"] == 2]
+            df, _ = apply_filters(df, cfg)
+            timestamps = []
+            for _, row in df.iterrows():
+                try:
+                    timestamps.append(match_clock_to_video_time(
+                        int(row["minute"]), int(row["second"]),
+                        int(row["resolved_period"]), period_start, period_offset,
+                    ))
+                except ValueError:
+                    timestamps.append(None)
+            df["video_timestamp"] = timestamps
+            df = df.dropna(subset=["video_timestamp"]).sort_values("video_timestamp")
+            raw_windows = []
+            for _, row in df.iterrows():
+                ts = row["video_timestamp"]
+                period = int(row["resolved_period"])
+                player = str(row.get("playerName", "")).strip()
+                player = "" if player.lower() == "nan" else player
+                prefix = (player + " - ") if player else ""
+                label = prefix + str(row["type"]) + " @ " + str(int(row["minute"])) + ":" + str(int(row["second"])).zfill(2) + " (P" + str(period) + ")"
+                raw_windows.append((ts - cfg["before_buffer"], ts + cfg["after_buffer"], label, period))
+            windows = merge_overlapping_windows(raw_windows, cfg["min_gap"])
+            log("    -> " + str(len(windows)) + " clips")
+            split_video = cfg.get("split_video", False)
+            video1 = cfg["video_file"].strip().strip("\"'")
+            video1_dur = get_video_duration(video1, ffmpeg_bin)
+            video2 = str(cfg.get("video2_file", "")).strip().strip("\"'") if split_video else None
+            video2_dur = get_video_duration(video2, ffmpeg_bin) if video2 else None
+            for s, e, lbl, period in windows:
+                src = video2 if (split_video and video2 and int(period) >= 2) else video1
+                src_dur = video2_dur if (split_video and video2 and int(period) >= 2) else video1_dur
+                cs, ce = max(0, s), min(src_dur, e)
+                if ce > cs:
+                    all_specs.append({"match_label": match_label, "match_idx": match_idx,
+                                      "src": src, "start": cs, "end": ce, "label": lbl})
+        except Exception as exc:
+            log("    [WARN] Skipped " + match_label + ": " + str(exc))
+
+    total_clips = len(all_specs)
+    if total_clips == 0:
+        log("[ERR] No clips matched any filter across all matches.")
+        return
+
+    log("\nCutting " + str(total_clips) + " clips...")
+    tmp_dir = tempfile.mkdtemp()
+    start_time = time.time()
+    try:
+        if mode == "per_match":
+            from collections import defaultdict
+            by_match = defaultdict(list)
+            for spec in all_specs:
+                by_match[spec["match_idx"]].append(spec)
+            clips_done = 0
+            for midx, specs in sorted(by_match.items()):
+                ml = specs[0]["match_label"]
+                safe = "".join(c if c.isalnum() or c in " _-" else "_" for c in ml).strip()[:60]
+                match_out = os.path.join(output_dir, safe + ".mp4")
+                log("\n[" + str(midx) + "/" + str(total_matches) + "] " + ml)
+                tmp_clips = []
+                for i, spec in enumerate(specs, 1):
+                    tmp_path = os.path.join(tmp_dir, "m" + str(midx).zfill(2) + "_c" + str(i).zfill(4) + ".mp4")
+                    try:
+                        cut_clip(ffmpeg_bin, spec["src"], spec["start"], spec["end"], tmp_path)
+                        tmp_clips.append(tmp_path)
+                        clips_done += 1
+                        prog(clips_done, total_clips, time.time() - start_time)
+                    except Exception as exc:
+                        log("  [WARN] " + str(exc))
+                if tmp_clips:
+                    try:
+                        concat_files(ffmpeg_bin, tmp_clips, match_out)
+                        log("  [OK] Saved: " + match_out)
+                    except Exception as exc:
+                        log("  [WARN] Concat fallido para " + ml + ", re-encodificando: " + str(exc)[:150])
+                        try:
+                            _combine_reels(ffmpeg_bin, tmp_clips, match_out)
+                            log("  [OK] Saved: " + match_out + " (re-encoded)")
+                        except Exception as exc2:
+                            log("  [ERR] " + ml + " fallido: " + str(exc2)[:200])
+                for p in tmp_clips:
+                    try: os.remove(p)
+                    except OSError: pass
+        else:
+            from collections import defaultdict
+            combined_out = os.path.join(output_dir, output_filename)
+            by_match = defaultdict(list)
+            for spec in all_specs:
+                by_match[spec["match_idx"]].append(spec)
+
+            all_sources = set(spec["src"] for spec in all_specs)
+            use_ts = len(all_sources) > 1
+            if use_ts:
+                log("[INFO] Múltiples fuentes — usando TS intermedio (sin re-encodificar video)")
+
+            clips_done = 0
+            all_tmp_clips = []
+            ext = ".ts" if use_ts else ".mp4"
+            for midx, specs in sorted(by_match.items()):
+                ml = specs[0]["match_label"]
+                for spec in specs:
+                    tmp_path = os.path.join(tmp_dir, "m" + str(midx).zfill(2) + "_c" + str(len(all_tmp_clips)).zfill(4) + ext)
+                    try:
+                        if use_ts:
+                            cut_clip_ts(ffmpeg_bin, spec["src"], spec["start"], spec["end"], tmp_path)
+                        else:
+                            cut_clip(ffmpeg_bin, spec["src"], spec["start"], spec["end"], tmp_path)
+                        all_tmp_clips.append(tmp_path)
+                        clips_done += 1
+                        prog(clips_done, total_clips, time.time() - start_time)
+                        log("  [" + str(clips_done) + "/" + str(total_clips) + "] " + ml + " - " + spec["label"])
+                    except Exception as exc:
+                        log("  [WARN] Clip fallido: " + str(exc))
+
+            if not all_tmp_clips:
+                log("[ERR] No se pudo cortar ningún clip.")
+            else:
+                log("\nConcatenando " + str(len(all_tmp_clips)) + " clips en " + output_filename + "...")
+                try:
+                    if use_ts:
+                        concat_ts_to_mp4(ffmpeg_bin, all_tmp_clips, combined_out)
+                    else:
+                        concat_files(ffmpeg_bin, all_tmp_clips, combined_out)
+                    log("[OK] Saved to: " + combined_out)
+                except Exception as exc:
+                    log("[ERR] Concat fallido: " + str(exc)[:300])
+            for p in all_tmp_clips:
+                try: os.remove(p)
+                except OSError: pass
+        prog(total_clips, total_clips, time.time() - start_time)
+        log("\n[OK] Multi-match export complete.")
+    finally:
+        try:
+            import shutil as _sh
+            _sh.rmtree(tmp_dir, ignore_errors=True)
+        except OSError: pass
 
 
 # =============================================================================

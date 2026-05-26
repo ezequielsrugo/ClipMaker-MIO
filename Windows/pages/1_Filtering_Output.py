@@ -62,6 +62,7 @@ _MATCH_SETUP_KEYS = [
     "video_path", "video2_path", "csv_path", "half1_time", "half2_time",
     "half3_time", "half4_time", "half5_time", "had_extra_time",
     "had_penalties", "split_video", "before_buffer", "after_buffer", "min_gap",
+    "filter_snapshot_name",
 ]
 
 
@@ -84,23 +85,66 @@ def _restore_match_setup(path):
         st.session_state[key] = value
 
 
+def _match_display_label(path):
+    for item in st.session_state.get("scraper_batch_results", []) or []:
+        if item.get("path") == path:
+            label = f"{item.get('home_team', '')} vs {item.get('away_team', '')}".strip(" vs ")
+            if label:
+                return label
+    return os.path.basename(path)
+
+
 def _choose_active_match_csv(page_key, current_path):
     paths = _scraped_match_paths()
     if len(paths) <= 1:
         return current_path
     default_idx = paths.index(current_path) if current_path in paths else 0
+
+    setup_by_csv = st.session_state.get("match_setup_by_csv", {})
+
+    def _status_label(path):
+        setup = setup_by_csv.get(path, {})
+        has_video = bool(setup.get("video_path") and os.path.exists(setup.get("video_path", "")))
+        has_snap = bool(setup.get("filter_snapshot_name"))
+        v_icon = "[V]" if has_video else "[ ]"
+        f_icon = "[F]" if has_snap else "[ ]"
+        return f"{v_icon} {f_icon}  {_match_display_label(path)}"
+
     with st.expander("Match Source", expanded=False):
+        search_query = st.text_input(
+            "Search match",
+            placeholder="Type to filter...",
+            key=f"{page_key}_match_search",
+            label_visibility="collapsed",
+        )
+        filtered_paths = [
+            p for p in paths
+            if not search_query or search_query.lower() in _match_display_label(p).lower()
+        ]
+        if not filtered_paths:
+            filtered_paths = paths
+
+        filtered_default = filtered_paths.index(current_path) if current_path in filtered_paths else 0
         selected = st.selectbox(
-            "Active match for this page",
-            paths,
-            index=default_idx,
-            format_func=os.path.basename,
+            "Active match",
+            filtered_paths,
+            index=filtered_default,
+            format_func=_status_label,
             key=f"{page_key}_active_match_csv",
         )
-        st.caption("Multi-scrape batches are available here one match at a time because clip cutting uses one match video and one CSV clock.")
+        snap_name = setup_by_csv.get(selected, {}).get("filter_snapshot_name", "")
+        if snap_name:
+            st.caption(f"Saved filter preset: **{snap_name}**")
+        else:
+            st.caption("No filter preset saved for this match yet.")
+        st.caption("[V] = video assigned  [F] = filter preset saved")
+
     if selected != current_path:
         _capture_match_setup(current_path)
         _restore_match_setup(selected)
+        snap = st.session_state.get("match_setup_by_csv", {}).get(selected, {}).get("filter_snapshot_name", "")
+        if snap:
+            st.session_state["_cm_snapshot_to_load"] = snap
         st.rerun()
     return current_path
 
@@ -678,6 +722,12 @@ with tab_manual:
         with _snap_save_col:
             _snap_name = st.text_input("Snapshot name", placeholder="e.g. Pressing_Press",
                                         key="_cm_snap_name_input", label_visibility="collapsed")
+            _link_to_match = st.checkbox(
+                "Link to active match",
+                value=True,
+                key="_cm_snap_link_match",
+                help="Associate this preset with the current match so it loads automatically next time.",
+            )
             if st.button("Save snapshot", key="_cm_save_snap", use_container_width=True):
                 if _snap_name:
                     _snap_data = {
@@ -686,9 +736,16 @@ with tab_manual:
                         "depth_zone_filter": st.session_state.get("_cm_depth_zone", ""),
                         "progressive_only":  st.session_state.get("_cm_progressive", False),
                         "selected_pass_types": st.session_state.get("_cm_selected_pass_types", []),
+                        "selected_players":  st.session_state.get("_cm_selected_players", []),
+                        "team_filter":       team_filter if team_filter != "All players" else "",
                     }
                     save_filter_snapshot(_snap_name, _snap_data)
-                    st.success(f"Saved: {_snap_name}")
+                    if _link_to_match:
+                        _active_csv = _ss("active_setup_csv_path") or _ss("csv_path") or final_csv
+                        if _active_csv:
+                            st.session_state.setdefault("match_setup_by_csv", {}).setdefault(_active_csv, {})["filter_snapshot_name"] = _snap_name
+                            st.session_state["filter_snapshot_name"] = _snap_name
+                    st.success(f"Saved: {_snap_name}" + (" (linked to match)" if _link_to_match else ""))
                 else:
                     st.warning("Enter a name first.")
 

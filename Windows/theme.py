@@ -1546,9 +1546,10 @@ def render_top_nav(current_page: str = ""):
         ("filtering", "pages/1_Filtering_Output.py", "Filtering", "[FILTER]"),
         ("analyst", "pages/2_The_Analysts_Room.py", "Analyst's Room", "[RESULT]"),
         ("tactical", "pages/3_Tactical_Lab.py", "Tactical Lab", "[DATA]"),
+        ("multi_match", "pages/4_Multi_Match_Export.py", "Multi-Export", "[RUN]"),
     ]
 
-    cols = st.columns([1.35, 1.75, 2.85, 2.25, 3.75, 2.0], gap="small")
+    cols = st.columns([1.35, 1.75, 2.85, 2.25, 2.4, 2.0, 2.0], gap="small")
     light_mode = st.session_state.get("light_mode", False)
     for col, (page_key, page_path, label, token) in zip(cols[:len(items)], items):
         with col:
@@ -1582,7 +1583,7 @@ def render_top_nav(current_page: str = ""):
                 "w.history.replaceState({},'',url.toString());"
                 "}"
                 "function syncThemeLinks(){"
-                "var links=w.document.querySelectorAll('[data-testid=\"stPageLink\"] a,a[href*=\"ClipMaker.py\"],a[href*=\"1_Filtering_Output.py\"],a[href*=\"2_The_Analysts_Room.py\"],a[href*=\"3_Tactical_Lab.py\"]');"
+                "var links=w.document.querySelectorAll('[data-testid=\"stPageLink\"] a,a[href*=\"ClipMaker.py\"],a[href*=\"1_Filtering_Output.py\"],a[href*=\"2_The_Analysts_Room.py\"],a[href*=\"3_Tactical_Lab.py\"],a[href*=\"4_Multi_Match_Export.py\"]');"
                 "links.forEach(function(a){"
                 "try{var u=new URL(a.getAttribute('href'),w.location.href);u.searchParams.set(queryKey,value);a.setAttribute('href',u.pathname+u.search+u.hash);}catch(e){}"
                 "});"

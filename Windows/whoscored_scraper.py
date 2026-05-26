@@ -480,7 +480,7 @@ def scrape_whoscored(url, log_queue, app_dir, enrich_xg=True):
             import requests as cffi_requests
             use_cffi = False
 
-        session = cffi_requests.Session(impersonate="chrome120") if use_cffi else cffi_requests.Session()
+        session = cffi_requests.Session(impersonate="chrome120", verify=False) if use_cffi else cffi_requests.Session()
         if not use_cffi:
             session.headers.update({
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -496,12 +496,12 @@ def scrape_whoscored(url, log_queue, app_dir, enrich_xg=True):
                 "Cache-Control": "max-age=0",
             })
         try:
-            session.get("https://www.whoscored.com", timeout=15)
+            session.get("https://www.whoscored.com", timeout=15, verify=False)
             time.sleep(1.5)
         except Exception:
             pass
 
-        response = session.get(url, timeout=30)
+        response = session.get(url, timeout=30, verify=False)
         if response.status_code == 403:
             raise ValueError("WhoScored blocked the request (403). Install curl_cffi for Chrome TLS impersonation: pip install curl_cffi")
         if response.status_code != 200:

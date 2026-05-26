@@ -217,6 +217,7 @@ _MATCH_SETUP_KEYS = [
     "video_path", "video2_path", "csv_path", "half1_time", "half2_time",
     "half3_time", "half4_time", "half5_time", "had_extra_time",
     "had_penalties", "split_video", "before_buffer", "after_buffer", "min_gap",
+    "filter_snapshot_name",
 ]
 
 
@@ -254,19 +255,35 @@ def _render_match_setup_selector():
         if st.session_state.get("csv_path"):
             st.session_state["active_setup_csv_path"] = st.session_state.get("csv_path")
         return
+
     current = st.session_state.get("active_setup_csv_path") or st.session_state.get("csv_path") or ""
     if current and current not in paths:
         current = ""
+    setup_by_csv = st.session_state.get("match_setup_by_csv", {})
+
+    def _has_video(path):
+        setup = setup_by_csv.get(path, {})
+        vp = setup.get("video_path", "")
+        return bool(vp and os.path.exists(vp))
+
+    def _has_filter(path):
+        return bool(setup_by_csv.get(path, {}).get("filter_snapshot_name"))
+
+    def _status_label(path):
+        v = "🎬" if _has_video(path) else "⚪"
+        f = "🔖" if _has_filter(path) else "⚪"
+        return f"{v}{f}  {_match_setup_label(path)}"
+
     options = [""] + paths
     selected = st.selectbox(
         "Setup match",
         options,
-        index=options.index(current),
-        format_func=_match_setup_label,
+        index=options.index(current) if current in options else 0,
+        format_func=lambda p: "Select a match..." if not p else _status_label(p),
         key="home_match_setup_selector",
-        help="Choose which scraped match the video, timestamps and clip settings apply to.",
+        help="Choose which scraped match to configure. 🎬 = video assigned  🔖 = filter preset saved",
     )
-    st.caption("Each scraped match keeps its own video file, kick-off timestamps and clip settings.")
+    st.caption("🎬 = video assigned  🔖 = filter preset saved")
     if not selected:
         return
     if selected != current:
@@ -274,6 +291,8 @@ def _render_match_setup_selector():
         st.session_state["active_setup_csv_path"] = selected
         _restore_match_setup(selected)
         st.rerun()
+    if current:
+        st.caption(f"Configuring: **{_match_setup_label(current)}**")
 
 
 def _scrape_url_batch(urls, out_queue, app_dir, save_dir):
